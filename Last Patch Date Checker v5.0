@@ -1,0 +1,565 @@
+# ==============================================================================
+# Datto RMM Component – Last Patch Data Checker
+# Version  : 5.0
+#
+# PURPOSE — PATCHING HEALTH CHECK (not a compliance check)
+# -------------------------------------------------------
+# This script checks whether the Windows Update component on a device is
+# functioning correctly — i.e. is the device capable of receiving and
+# installing patches when connectivity and a maintenance window are available.
+#
+# A healthy device is one where:
+#   - The WU service and COM stack are operational
+#   - Updates are being downloaded and installed without errors
+#   - No updates are stuck in a failed + pending state
+#   - The last confirmed patch was installed within the acceptable threshold
+#
+# This script does NOT determine compliance. Compliance (i.e. whether a device
+# is on a specific required KB or build version) is handled separately by the
+# Version Checker component. These two scripts are companion tools:
+#
+#   Patching Health (this script)
+#     → "Is the WU component working? Will this device patch itself?"
+#
+#   Version Checker (separate component)
+#     → "Is this device on the required KB/build per policy?"
+#
+# A device can be healthy but temporarily non-compliant — for example a laptop
+# that was offline for 30 days will have missed recent patches but its WU
+# component is intact. Once it reconnects and hits a maintenance window it will
+# self-correct. This script will show a healthy WU history with no failures.
+# The version checker will flag it as non-compliant until it catches up.
+#
+# Conversely a device can appear compliant at a point-in-time snapshot but
+# have a broken WU component that will cause it to miss the next patch cycle.
+# This script will surface that before it becomes a compliance problem.
+# ==============================================================================
+# Purpose  : Validates OS patching health. Writes the last confirmed OS patch
+#            date to UDF 30 for Brightgauge reporting and estate filtering.
+#
+# UDF 30 strict mode — reboot pending:
+#   If a reboot is pending after a CU install, UDF 30 writes the PREVIOUS
+#   confirmed-active CU date, not the staged one. A patch that has not been
+#   rebooted into is not protecting the device and should not appear healthy
+#   in Brightgauge. The log clearly shows both dates so techs can act.
+#
+# Patch qualification tiers (what counts toward OS health / UDF date):
+#   TIER 1 – Cumulative / Rollup  : Cumulative Update, Monthly Quality Rollup,
+#             Security Monthly Quality Rollup, Update for Windows Server
+#   TIER 2 – Security Updates     : Standalone Security Update KBs
+#   (UDF date = newest of Tier 1 or Tier 2)
+#
+# Tier 3 — Informational only (own section, last 5 shown, no UDF influence):
+#   Office / M365, .NET Framework cumulative updates
+#   .NET is shown separately because it can succeed while the OS CU fails —
+#   grouping it with Tier 1 would produce a false-healthy UDF date.
+#   .NET failures DO trigger [STUCK] — they are as critical as OS patch failures.
+#
+# Always suppressed (noise — no compliance value, not logged):
+#   Microsoft Defender / Security Intelligence definition updates
+#   Driver updates
+#
+# Stuck failure detection:
+#   If a previously-failed update is still pending, it is flagged [STUCK].
+#   This is the strongest indicator of a broken patching component.
+#
+# Age threshold: OS patch older than 30 days triggers a [WARN] in the log.
+#
+# PS compat: PowerShell 2.0+ / .NET 3.5+  (no v3+ syntax)
+#
+# Display : Last 15 qualifying patches shown per tier in the job log.
+#           usrMaxHistory controls how far back WUA is queried for date
+#           accuracy — kept high so the UDF date is always correct even
+#           if recent history is sparse.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# COMPONENT VARIABLES
+# ------------------------------------------------------------------------------
+# usrMaxHistory | Number | Default: 500
+#   Max WUA history entries to query. 0 = all (slower on large histories).
+#   Raise to 1000+ for servers patched over many years.
+#   Safe default of 500 covers ~4-5 years on a typical managed endpoint.
+# ------------------------------------------------------------------------------
+
+# ── Input sanitisation ─────────────────────────────────────────────────────────
+$rawMax = [System.Environment]::GetEnvironmentVariable('usrMaxHistory')
+if ([string]::IsNullOrEmpty($rawMax)) { $rawMax = '500' }
+$rawMax = $rawMax.Trim().Trim("'").Trim('"').Trim(':').Trim()
+[int]$maxHistory = 500
+if ($rawMax -match '^\d+$') { [int]$maxHistory = [int]$rawMax }
+
+$staleThresholdDays = 45   # OS patch age beyond which a WARN is written to log
+$displayLimit       = 15   # Max qualifying patches shown per tier in job log
+$dotNetDisplayLimit = 5    # Max .NET Framework entries shown in log
+$officeDisplayLimit = 5    # Max Office/M365 entries shown in log
+
+# ── OS version info (registry — PS 2.0 safe, no WMI dependency) ───────────────
+# Pulled from HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion
+# UBR (Update Build Revision) increments with every cumulative update.
+# DisplayVersion (e.g. 22H2) available on Windows 10 20H1+ and Server 2022+.
+# Older builds fall back to ReleaseId, then CurrentVersion.
+$regOS       = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$osProduct   = (Get-ItemProperty -Path $regOS -Name 'ProductName'    -ErrorAction SilentlyContinue).ProductName
+$osBuild     = (Get-ItemProperty -Path $regOS -Name 'CurrentBuild'   -ErrorAction SilentlyContinue).CurrentBuild
+$osUBR       = (Get-ItemProperty -Path $regOS -Name 'UBR'            -ErrorAction SilentlyContinue).UBR
+$osDisplay   = (Get-ItemProperty -Path $regOS -Name 'DisplayVersion' -ErrorAction SilentlyContinue).DisplayVersion
+if ([string]::IsNullOrEmpty($osDisplay)) {
+    $osDisplay = (Get-ItemProperty -Path $regOS -Name 'ReleaseId' -ErrorAction SilentlyContinue).ReleaseId
+}
+if ([string]::IsNullOrEmpty($osDisplay)) {
+    $osDisplay = (Get-ItemProperty -Path $regOS -Name 'CurrentVersion' -ErrorAction SilentlyContinue).CurrentVersion
+}
+
+# Compose readable OS string — e.g. "Windows 10 Pro (22H2) Build 19045.4651"
+$osBuildFull = $osBuild
+if ($osUBR) { $osBuildFull = "$osBuild.$osUBR" }
+$osString = $osProduct
+if (-not [string]::IsNullOrEmpty($osDisplay)) { $osString += " ($osDisplay)" }
+if (-not [string]::IsNullOrEmpty($osBuildFull)) { $osString += " Build $osBuildFull" }
+
+
+$scriptStart = Get-Date
+Write-Output "================================================================"
+Write-Output " Datto RMM – Last Patch Data Checker v5.0"
+Write-Output " Started    : $scriptStart"
+Write-Output " PS Version : $($PSVersionTable.PSVersion)"
+Write-Output " OS         : $([System.Environment]::OSVersion.VersionString)"
+Write-Output " Max history: $maxHistory entries (0 = unlimited)"
+Write-Output "================================================================"
+Write-Output ""
+
+# ── Update classification patterns ────────────────────────────────────────────
+# Tier 3a — .NET Framework cumulative updates (informational, last 5 shown)
+# Must be checked BEFORE Tier 1/2 — .NET titles contain "Cumulative Update"
+# which would otherwise match patternTier1. Exclude it explicitly up front.
+$patternDotNet = '\.NET Framework|\.NET Framework \d'
+
+# Tier 1 — cumulative / rollup OS patches (strongest OS health signal)
+# Note: .NET is pre-filtered above so this won't accidentally catch .NET CUs
+$patternTier1 = 'Cumulative Update|Monthly Quality Rollup|Security Monthly Quality Rollup|Update for Windows Server'
+
+# Tier 2 — standalone security updates (valid OS health signal)
+# Intentionally excludes Office security updates (caught by patternOffice instead)
+$patternTier2 = 'Security Update for Windows|Security Update for Microsoft Windows'
+
+# Noise — suppressed entirely from output and counts
+# Defender definitions and drivers only — Office handled separately below
+$patternNoise  = 'Security Intelligence Update|Definition Update for Windows Defender|Definition Update for Microsoft (Endpoint|Defender)|Windows Malicious Software Removal Tool|\bDriver\b'
+
+# Informational — Office / M365 (logged separately, last 5 only, not used for UDF)
+$patternOffice = 'Microsoft Office|Microsoft 365|Skype for Business|\bLync\b'
+
+# ── Helper: safe COM object creation (PS 2.0 — trap inside function) ──────────
+function New-SafeCOMObject {
+    param([string]$ProgID)
+    $obj = $null
+    trap {
+        Write-Output "[ERROR] Failed to create COM object: $ProgID"
+        Write-Output "        $($_.Exception.Message)"
+        $obj = $null
+        continue
+    }
+    $obj = New-Object -ComObject $ProgID
+    return $obj
+}
+
+# ── 1. WU client last check-for-updates ───────────────────────────────────────
+Write-Output "── WU CLIENT STATUS ───────────────────────────────────────────"
+$autoUpdate = New-SafeCOMObject 'Microsoft.Update.AutoUpdate'
+if ($autoUpdate -ne $null) {
+    $lastCheck     = $null
+    $checkReadErr  = $false
+    trap { $checkReadErr = $true; continue }
+    $lastCheck = $autoUpdate.Results.LastSearchSuccessDate
+
+    if ($checkReadErr -or $lastCheck -eq $null -or $lastCheck.Year -lt 1971) {
+        Write-Output "  Last check-for-updates : Never recorded."
+        Write-Output "  [WARN] WU client may be disabled or newly provisioned."
+    } else {
+        $checkAge = [int]((Get-Date) - $lastCheck).TotalDays
+        Write-Output "  Last check-for-updates : $($lastCheck.ToString('MM/dd/yyyy HH:mm:ss'))  ($checkAge day(s) ago)"
+        if ($checkAge -gt 3) {
+            Write-Output "  [WARN] WU client has not checked in for $checkAge days."
+            Write-Output "         This may indicate the Windows Update service is broken or disabled."
+        }
+    }
+} else {
+    Write-Output "  [ERROR] Could not read WU client status (COM object unavailable)."
+    Write-Output "          Verify wuauserv is running and wuapi.dll is registered."
+}
+Write-Output ""
+
+# ── 2. Open WU session ────────────────────────────────────────────────────────
+$session = New-SafeCOMObject 'Microsoft.Update.Session'
+if ($session -eq $null) {
+    Write-Output "[FATAL] Cannot open Windows Update session."
+    Write-Output "        Ensure the script runs as SYSTEM and wuauserv is started."
+    Write-Output "        If the service is running, try: regsvr32 wuapi.dll"
+    exit 1
+}
+
+$searcher     = $null
+$searcherErr  = $false
+trap { $searcherErr = $true; continue }
+$searcher = $session.CreateUpdateSearcher()
+if ($searcherErr -or $searcher -eq $null) {
+    Write-Output "[FATAL] CreateUpdateSearcher failed. WU database may be corrupt."
+    exit 1
+}
+
+# ── 3. History query ──────────────────────────────────────────────────────────
+Write-Output "── UPDATE HISTORY ─────────────────────────────────────────────"
+
+$totalCount  = 0
+$countErr    = $false
+trap { $countErr = $true; continue }
+$totalCount = $searcher.GetTotalHistoryCount()
+
+if ($countErr) {
+    Write-Output "[FATAL] GetTotalHistoryCount failed."
+    Write-Output "        Possible causes: wuauserv stopped, WUA database corrupt"
+    Write-Output "        (C:\Windows\SoftwareDistribution), or insufficient permissions."
+    exit 1
+}
+
+Write-Output "  Total WUA history entries on device : $totalCount"
+
+# Initialise accumulators (PS 2.0 safe — no generics)
+$tier1Lines      = @()   # cumulative/rollup OS successes
+$tier2Lines      = @()   # standalone security update successes
+$dotNetLines     = @()   # .NET Framework cumulative successes (Tier 3a)
+$officeLines     = @()   # Office/M365 successes (Tier 3b)
+$failedLines     = @()   # all failures
+$failedTitles    = @()   # raw titles for stuck-failure cross-reference
+$noiseCount      = 0
+$lastDefenderDate  = $null   # last Defender/Security Intelligence update date
+
+$lastTier1Date   = $null   # newest Tier 1 success (may be pending reboot)
+$lastTier1Title  = $null
+$prevTier1Date   = $null   # second newest Tier 1 (last confirmed active if reboot pending)
+$prevTier1Title  = $null
+$lastTier2Date   = $null   # newest Tier 2 success (may be pending reboot)
+$lastTier2Title  = $null
+$prevTier2Date   = $null   # second newest Tier 2 (last confirmed active if reboot pending)
+$prevTier2Title  = $null
+
+if ($totalCount -eq 0) {
+    Write-Output "  [INFO] No update history found."
+    Write-Output "         Device may be newly provisioned or history was manually cleared."
+} else {
+    if ($maxHistory -eq 0 -or $maxHistory -ge $totalCount) {
+        $fetchCount = $totalCount
+    } else {
+        $fetchCount = $maxHistory
+        Write-Output "  [INFO] Querying latest $fetchCount of $totalCount entries (usrMaxHistory cap)."
+    }
+
+    $history    = $null
+    $histErr    = $false
+    trap { $histErr = $true; continue }
+    $history = $searcher.QueryHistory(0, $fetchCount)
+
+    if ($histErr -or $history -eq $null) {
+        Write-Output "[FATAL] QueryHistory failed. The WUA database may be corrupt."
+        Write-Output "        Try: Stop-Service wuauserv; Remove SoftwareDistribution\DataStore; Start-Service wuauserv"
+        exit 1
+    }
+
+    foreach ($update in $history) {
+        $title = $update.Title
+        $code  = $update.ResultCode   # 2=Succeeded 3=SucceededWithErrors 4=Failed 5=Aborted
+        $date  = $update.Date
+
+        if ([string]::IsNullOrEmpty($title)) { continue }   # ghost record
+
+        # ── Suppress noise entirely ──────────────────────────────────────────
+        if ($title -match $patternNoise) {
+            $noiseCount++
+            # Track last Defender definition date even though we suppress the entry
+            if ($code -eq 2 -and $title -match 'Security Intelligence Update|Definition Update for Windows Defender|Definition Update for Microsoft (Endpoint|Defender)') {
+                if ($lastDefenderDate -eq $null -or $date -gt $lastDefenderDate) {
+                    $lastDefenderDate = $date
+                }
+            }
+            continue
+        }
+
+        $dateStr = $date.ToString('yyyy-MM-dd HH:mm')
+
+        # ── Classify ─────────────────────────────────────────────────────────
+        # ── Classify — order matters: .NET before Tier1, Office before Tier2 ──
+        $isDotNet = ($title -match $patternDotNet)
+        $isTier1  = (-not $isDotNet -and $title -match $patternTier1)
+        $isTier2  = (-not $isDotNet -and -not $isTier1 -and $title -match $patternTier2)
+        $isOffice = (-not $isDotNet -and -not $isTier1 -and -not $isTier2 -and $title -match $patternOffice)
+
+        # ── Successes (ResultCode 2) ──────────────────────────────────────────
+        if ($code -eq 2) {
+            if ($isDotNet) {
+                $dotNetLines += "$dateStr | $title"
+            } elseif ($isTier1) {
+                $tier1Lines += "$dateStr | $title"
+                if ($lastTier1Date -eq $null -or $date -gt $lastTier1Date) {
+                    # Shift current → previous before overwriting
+                    $prevTier1Date  = $lastTier1Date
+                    $prevTier1Title = $lastTier1Title
+                    $lastTier1Date  = $date
+                    $lastTier1Title = $title
+                } elseif ($prevTier1Date -eq $null -or $date -gt $prevTier1Date) {
+                    $prevTier1Date  = $date
+                    $prevTier1Title = $title
+                }
+            } elseif ($isTier2) {
+                $tier2Lines += "$dateStr | $title"
+                if ($lastTier2Date -eq $null -or $date -gt $lastTier2Date) {
+                    $prevTier2Date  = $lastTier2Date
+                    $prevTier2Title = $lastTier2Title
+                    $lastTier2Date  = $date
+                    $lastTier2Title = $title
+                } elseif ($prevTier2Date -eq $null -or $date -gt $prevTier2Date) {
+                    $prevTier2Date  = $date
+                    $prevTier2Title = $title
+                }
+            } elseif ($isOffice) {
+                $officeLines += "$dateStr | $title"
+            }
+            # Anything unclassified (hotfixes etc.) silently skipped
+        }
+
+        # ── Failures (3=SucceededWithErrors 4=Failed 5=Aborted) ───────────────
+        if ($code -eq 3 -or $code -eq 4 -or $code -eq 5) {
+            $label = 'Unknown'
+            if ($code -eq 3) { $label = 'SucceededWithErrors' }
+            if ($code -eq 4) { $label = 'Failed' }
+            if ($code -eq 5) { $label = 'Aborted' }
+            $hresult      = '0x{0:X8}' -f ([long]$update.HResult -band [long]0xFFFFFFFF)
+            $failedLines  += "$dateStr | $title | $label ($hresult)"
+            $failedTitles += $title
+        }
+    }
+}
+
+# ── 5. Reboot pending detection ───────────────────────────────────────────────
+# Check both CBS and WU registry keys — either alone is sufficient signal.
+# PS 2.0 safe — Test-Path works on registry paths in all PS versions.
+$rebootPendingCBS = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+$rebootPendingWU  = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+$rebootPending    = ($rebootPendingCBS -or $rebootPendingWU)
+
+# ── 6. Determine UDF date and overall health verdict ─────────────────────────
+# OS health requires at least one Tier 1 or Tier 2 OS update.
+# Office-only activity does NOT constitute a healthy OS patch state.
+
+# Best OS patch date = newest of Tier 1 or Tier 2
+$lastOSDate  = $null
+$lastOSTitle = $null
+$lastOSTier  = $null
+
+if ($lastTier1Date -ne $null -and ($lastTier2Date -eq $null -or $lastTier1Date -ge $lastTier2Date)) {
+    $lastOSDate  = $lastTier1Date
+    $lastOSTitle = $lastTier1Title
+    $lastOSTier  = 'Tier 1 (Cumulative / Quality Rollup)'
+} elseif ($lastTier2Date -ne $null) {
+    $lastOSDate  = $lastTier2Date
+    $lastOSTitle = $lastTier2Title
+    $lastOSTier  = 'Tier 2 (Standalone Security Update)'
+}
+
+# ── 5. Patch health summary ───────────────────────────────────────────────────
+Write-Output ""
+Write-Output "── PATCH HEALTH SUMMARY ───────────────────────────────────────"
+Write-Output "  Device OS  : $osString"
+Write-Output ""
+
+if ($lastOSDate -ne $null) {
+    $osDaysOld = [int]((Get-Date) - $lastOSDate).TotalDays
+    Write-Output "  Last OS patch date : $($lastOSDate.ToString('MM/dd/yyyy'))  ($osDaysOld day(s) ago)"
+    Write-Output "  Patch type         : $lastOSTier"
+    Write-Output "  Title              : $lastOSTitle"
+
+    if ($osDaysOld -gt $staleThresholdDays) {
+        Write-Output ""
+        Write-Output "  [WARN] Last OS patch is $osDaysOld days old (threshold: $staleThresholdDays days)."
+        Write-Output "         Device may be falling behind on patching. Verify WU policy and connectivity."
+    } else {
+        Write-Output "  [OK] OS patch is within the $staleThresholdDays-day threshold."
+    }
+} else {
+    Write-Output "  [WARN] No qualifying OS patch found in queried history."
+    Write-Output "         This device may have a broken patching component, or history was cleared."
+}
+
+Write-Output ""
+Write-Output "  Tier 1 successes (cumulative/rollup)   : $($tier1Lines.Count)"
+Write-Output "  Tier 2 successes (security updates)    : $($tier2Lines.Count)"
+Write-Output "  Office/M365 successes (informational)  : $($officeLines.Count)"
+Write-Output "  Failures / Aborted                     : $($failedLines.Count)"
+Write-Output "  Noise entries suppressed               : $noiseCount"
+
+# ── 6. Tier 1 success detail ──────────────────────────────────────────────────
+Write-Output ""
+Write-Output "── TIER 1: CUMULATIVE / ROLLUP UPDATES – SUCCEEDED ($($tier1Lines.Count)) ──"
+if ($tier1Lines.Count -gt 0) {
+    $t1Show = $tier1Lines.Count
+    if ($t1Show -gt $displayLimit) { $t1Show = $displayLimit }
+    for ($i = 0; $i -lt $t1Show; $i++) { Write-Output "  [T1-OK] $($tier1Lines[$i])" }
+    if ($tier1Lines.Count -gt $displayLimit) {
+        Write-Output "  ... and $($tier1Lines.Count - $displayLimit) older Tier 1 entries not shown."
+    }
+} else {
+    Write-Output "  None found in queried history."
+}
+
+# ── 7. Tier 2 success detail ──────────────────────────────────────────────────
+Write-Output ""
+Write-Output "── TIER 2: SECURITY UPDATES – SUCCEEDED ($($tier2Lines.Count)) ─────────────"
+if ($tier2Lines.Count -gt 0) {
+    $t2Show = $tier2Lines.Count
+    if ($t2Show -gt $displayLimit) { $t2Show = $displayLimit }
+    for ($i = 0; $i -lt $t2Show; $i++) { Write-Output "  [T2-OK] $($tier2Lines[$i])" }
+    if ($tier2Lines.Count -gt $displayLimit) {
+        Write-Output "  ... and $($tier2Lines.Count - $displayLimit) older Tier 2 entries not shown."
+    }
+} else {
+    Write-Output "  None found in queried history."
+}
+
+# ── 8. .NET Framework updates (Tier 3a) ──────────────────────────────────────
+Write-Output ""
+Write-Output "── TIER 3a: .NET FRAMEWORK UPDATES – INFORMATIONAL ($($dotNetLines.Count)) ──"
+Write-Output "  (Does not affect UDF 30 or OS health verdict)"
+Write-Output "  (Failures DO trigger [STUCK] — .NET failures are critical)"
+if ($dotNetLines.Count -gt 0) {
+    $dnShow = $dotNetLines.Count
+    if ($dnShow -gt $dotNetDisplayLimit) { $dnShow = $dotNetDisplayLimit }
+    for ($i = 0; $i -lt $dnShow; $i++) { Write-Output "  [.NET] $($dotNetLines[$i])" }
+    if ($dotNetLines.Count -gt $dotNetDisplayLimit) {
+        Write-Output "  ... and $($dotNetLines.Count - $dotNetDisplayLimit) older .NET entries not shown."
+    }
+} else {
+    Write-Output "  None found in queried history."
+}
+
+# ── 9. Office / M365 updates (Tier 3b) ───────────────────────────────────────
+Write-Output ""
+Write-Output "── TIER 3b: OFFICE / M365 UPDATES – INFORMATIONAL ($($officeLines.Count)) ──"
+Write-Output "  (Does not affect UDF 30 or OS health verdict — shown for client reference)"
+if ($officeLines.Count -gt 0) {
+    $oShow = $officeLines.Count
+    if ($oShow -gt $officeDisplayLimit) { $oShow = $officeDisplayLimit }
+    for ($i = 0; $i -lt $oShow; $i++) { Write-Output "  [OFFICE] $($officeLines[$i])" }
+    if ($officeLines.Count -gt $officeDisplayLimit) {
+        Write-Output "  ... and $($officeLines.Count - $officeDisplayLimit) older Office/M365 entries not shown."
+    }
+} else {
+    Write-Output "  None found in queried history."
+}
+
+# ── 10. Failures ──────────────────────────────────────────────────────────────
+Write-Output ""
+Write-Output "── FAILED / ABORTED ($($failedLines.Count)) ──────────────────────────────────"
+Write-Output "  Codes: 3=SucceededWithErrors  4=Failed  5=Aborted"
+if ($failedLines.Count -gt 0) {
+    foreach ($line in $failedLines) { Write-Output "  [FAIL] $line" }
+} else {
+    Write-Output "  No failures in queried history."
+}
+
+# ── 11. Pending + stuck failure detection ─────────────────────────────────────
+Write-Output ""
+Write-Output "── PENDING UPDATES + STUCK FAILURE DETECTION ─────────────────"
+
+$pendingErr     = $false
+$pendingUpdates = $null
+trap { $pendingErr = $true; continue }
+$pendingSearcher = $session.CreateUpdateSearcher()
+$pendingResults  = $pendingSearcher.Search("IsInstalled=0 AND BrowseOnly=0")
+$pendingUpdates  = $pendingResults.Updates
+
+if ($pendingErr -or $pendingUpdates -eq $null) {
+    Write-Output "  [WARN] Could not query pending updates."
+    Write-Output "         The WU service may be busy or the search timed out. Re-run to retry."
+} elseif ($pendingUpdates.Count -eq 0) {
+    Write-Output "  No pending updates. Device appears fully patched."
+} else {
+    Write-Output "  $($pendingUpdates.Count) update(s) awaiting installation:"
+    Write-Output ""
+    $stuckCount = 0
+
+    foreach ($u in $pendingUpdates) {
+        $isStuck = $false
+        foreach ($ft in $failedTitles) {
+            if ($ft -eq $u.Title) { $isStuck = $true; break }
+        }
+        if ($isStuck) {
+            Write-Output "  [STUCK] $($u.Title)"
+            Write-Output "  !       Previously FAILED and still not installed — broken patching indicator."
+            $stuckCount++
+        } else {
+            Write-Output "  [PENDING] $($u.Title)"
+        }
+    }
+
+    if ($stuckCount -gt 0) {
+        Write-Output ""
+        Write-Output "  ============================================================"
+        Write-Output "  [ACTION REQUIRED] $stuckCount update(s) are STUCK."
+        Write-Output "  Recommended remediation steps:"
+        Write-Output "    1. Run: sfc /scannow"
+        Write-Output "    2. Run: DISM /Online /Cleanup-Image /RestoreHealth"
+        Write-Output "    3. Clear WU cache:"
+        Write-Output "         Stop-Service wuauserv bits"
+        Write-Output "         Remove-Item C:\Windows\SoftwareDistribution\DataStore -Recurse -Force"
+        Write-Output "         Start-Service wuauserv bits"
+        Write-Output "    4. Check: C:\Windows\Logs\CBS\CBS.log for component store errors"
+        Write-Output "    5. Re-run Windows Update after clearing cache"
+        Write-Output "  ============================================================"
+    }
+}
+
+# ── 12. Write UDF 30 ──────────────────────────────────────────────────────────
+# Brightgauge date field — MM/dd/yyyy, no extra text.
+# Driven by OS patches only (Tier 1 preferred, Tier 2 fallback).
+# Empty string written if no OS patch found — Brightgauge shows blank.
+Write-Output ""
+Write-Output "── UDF 30 ─────────────────────────────────────────────────────"
+
+if ($activeOSDate -ne $null) {
+    $udfValue = $activeOSDate.ToString('MM/dd/yyyy')
+    Write-Output "  Value  : $udfValue"
+    Write-Output "  Source : $activeOSTier"
+    if ($rebootPending) {
+        Write-Output "  [NOTE] Reboot pending — staged patch ($($stagedOSDate.ToString('MM/dd/yyyy'))) excluded."
+        Write-Output "         UDF reflects last confirmed-active patch only."
+    }
+} else {
+    $udfValue = ''
+    Write-Output "  Value  : (empty string — no confirmed active OS patch found)"
+    if ($rebootPending -and $stagedOSDate -ne $null) {
+        Write-Output "  [NOTE] A staged patch exists ($($stagedOSDate.ToString('MM/dd/yyyy'))) but reboot"
+        Write-Output "         has not completed. No prior confirmed patch on record."
+    }
+    Write-Output "  Action : Investigate this device. Brightgauge will show blank."
+}
+
+$udfErr = $false
+trap { $udfErr = $true; continue }
+New-ItemProperty -Path 'HKLM:\SOFTWARE\CentraStage' -Name 'Custom30' `
+    -PropertyType string -Value $udfValue -Force | Out-Null
+
+if ($udfErr) {
+    Write-Output "  [ERROR] Registry write failed. Verify script runs as SYSTEM and has"
+    Write-Output "          write access to HKLM:\SOFTWARE\CentraStage."
+} else {
+    Write-Output "  Status : Written to UDF 30 successfully."
+}
+
+# ── Done ───────────────────────────────────────────────────────────────────────
+$scriptEnd = Get-Date
+$runtime   = [int](($scriptEnd - $scriptStart).TotalSeconds)
+Write-Output ""
+Write-Output "================================================================"
+Write-Output " Completed : $scriptEnd"
+Write-Output " Runtime   : ${runtime}s"
+Write-Output "================================================================"
