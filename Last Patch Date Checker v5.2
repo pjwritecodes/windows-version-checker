@@ -1,0 +1,183 @@
+# ==============================================================================
+# Datto RMM Component – Last Patch Data Checker
+# Version  : 5.2
+#
+# CHANGELOG v5.2
+# --------------
+# - Dropped WU COM history entirely. WU COM is unreliable across the estate:
+#     - Cases where patching engine does not write to WU COM history
+#     - Cases DISM-applied patches do not write to WU COM history
+#     - Cases WU COM pending/stuck detection misleads on Datto-managed devices
+#   Captures patches applied via any mechanism: WUA, DISM, Datto, manual MSU.
+# - Sentinel '01/01/2000' written if no valid dated entry found.
+# - KBs with null InstalledOn are logged explicitly so techs can see them.
+#
+# PURPOSE — PATCHING HEALTH CHECK (not a compliance check)
+# -------------------------------------------------------
+# Answers one question: when did a patch last land on this device?
+# UDF 30 = InstalledOn date of the most recently installed Security Update
+# or Update KB, sourced from WMI regardless of how the patch was applied.
+#
+# Companion component:
+#   Monthly CU Status Check → UDF 29 (Current / In Progress / Behind)
+#   Use both UDFs together in BrightGauge for full patching picture:
+#     UDF 30 stale + UDF 29 Behind → patching broken, remediate
+#     UDF 30 recent + UDF 29 Behind → patches landing, build catching up
+#     UDF 30 = 01/01/2000            → investigate WMI, start here
+#
+# UDF 30 values:
+#   MM/dd/yyyy  — date of last detected patch
+#   01/01/2000  — sentinel: no valid patch date found, investigate device
+#
+# PS compat: PowerShell 2.0+ / .NET 3.5+ (no v3+ syntax)
+# ==============================================================================
+
+$staleThresholdDays = 45   # days since last patch before [WARN] is logged
+
+# ── OS version info ────────────────────────────────────────────────────────────
+$regOS     = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$osProduct = (Get-ItemProperty -Path $regOS -Name 'ProductName'    -ErrorAction SilentlyContinue).ProductName
+$osBuild   = (Get-ItemProperty -Path $regOS -Name 'CurrentBuild'   -ErrorAction SilentlyContinue).CurrentBuild
+$osUBR     = (Get-ItemProperty -Path $regOS -Name 'UBR'            -ErrorAction SilentlyContinue).UBR
+$osDisplay = (Get-ItemProperty -Path $regOS -Name 'DisplayVersion' -ErrorAction SilentlyContinue).DisplayVersion
+if ([string]::IsNullOrEmpty($osDisplay)) {
+    $osDisplay = (Get-ItemProperty -Path $regOS -Name 'ReleaseId' -ErrorAction SilentlyContinue).ReleaseId
+}
+if ([string]::IsNullOrEmpty($osDisplay)) {
+    $osDisplay = (Get-ItemProperty -Path $regOS -Name 'CurrentVersion' -ErrorAction SilentlyContinue).CurrentVersion
+}
+
+$osBuildFull = $osBuild
+if ($osUBR) { $osBuildFull = "$osBuild.$osUBR" }
+$osString = $osProduct
+if (-not [string]::IsNullOrEmpty($osDisplay))   { $osString += " ($osDisplay)" }
+if (-not [string]::IsNullOrEmpty($osBuildFull)) { $osString += " Build $osBuildFull" }
+
+$scriptStart = Get-Date
+Write-Output "================================================================"
+Write-Output " Datto RMM – Last Patch Data Checker v5.2"
+Write-Output " Started : $scriptStart"
+Write-Output " OS      : $osString"
+Write-Output "================================================================"
+Write-Output ""
+
+# ==============================================================================
+# SECTION 1 — Get-HotFix
+# ==============================================================================
+Write-Output "── INSTALLED PATCHES (Get-HotFix) ─────────────────────────────"
+Write-Output "  Queries WMI directly. Captures patches applied via WUA, DISM,"
+Write-Output "  Datto patching engine, or manual MSU install."
+Write-Output ""
+
+$hotfixDate = $null
+$hotfixKB   = $null
+$hotfixDesc = $null
+$hotfixErr  = $false
+
+trap { $hotfixErr = $true; continue }
+$hotfixes = Get-HotFix -ErrorAction SilentlyContinue |
+    Where-Object { $_.Description -match 'Security Update|Update' } |
+    Sort-Object InstalledOn -Descending
+
+if ($hotfixErr -or $hotfixes -eq $null) {
+    Write-Output "  [ERROR] Get-HotFix failed. WMI may be unavailable or corrupt."
+    Write-Output "          Run: winmgmt /resetrepository"
+    Write-Output "          Sentinel date will be written to UDF 30."
+} else {
+    $total = @($hotfixes).Count
+    Write-Output "  Qualifying entries found: $total"
+    Write-Output ""
+
+    $nullCount = 0
+    foreach ($hf in $hotfixes) {
+        if ($hf.InstalledOn -eq $null) {
+            Write-Output "  [NO DATE] $($hf.HotFixID) | $($hf.Description)"
+            $nullCount++
+        } else {
+            Write-Output "  [OK] $($hf.InstalledOn.ToString('MM/dd/yyyy')) | $($hf.HotFixID) | $($hf.Description)"
+        }
+    }
+
+    if ($nullCount -gt 0) {
+        Write-Output ""
+        Write-Output "  [NOTE] $nullCount KB(s) had no InstalledOn date recorded in WMI."
+        Write-Output "         Known WMI limitation — these entries are skipped."
+    }
+
+    # Take newest entry with a valid date
+    $best = $null
+    foreach ($hf in $hotfixes) {
+        if ($hf.InstalledOn -ne $null) {
+            $best = $hf
+            break
+        }
+    }
+
+    if ($best -ne $null) {
+        $hotfixDate = $best.InstalledOn
+        $hotfixKB   = $best.HotFixID
+        $hotfixDesc = $best.Description
+    }
+}
+
+# ==============================================================================
+# SECTION 2 — Summary + UDF 30 write
+# ==============================================================================
+Write-Output ""
+Write-Output "── PATCH HEALTH SUMMARY ───────────────────────────────────────"
+Write-Output "  Device : $osString"
+Write-Output ""
+
+if ($hotfixDate -ne $null) {
+    $udfValue = $hotfixDate.ToString('MM/dd/yyyy')
+    $daysOld  = [int]((Get-Date) - $hotfixDate).TotalDays
+
+    Write-Output "  Last patch date : $udfValue  ($daysOld day(s) ago)"
+    Write-Output "  KB              : $hotfixKB"
+    Write-Output "  Description     : $hotfixDesc"
+    Write-Output ""
+
+    if ($daysOld -gt $staleThresholdDays) {
+        Write-Output "  [WARN] Last patch is $daysOld days old (threshold: $staleThresholdDays days)."
+        Write-Output "         Verify Datto patching policy is active and the device"
+        Write-Output "         was online during the last maintenance window."
+    } else {
+        Write-Output "  [OK] Device is within the $staleThresholdDays-day patch threshold."
+    }
+
+} else {
+    $udfValue = '01/01/2000'
+    Write-Output "  [WARN] No valid patch date found."
+    Write-Output "         Possible causes:"
+    Write-Output "           - Device has never been patched"
+    Write-Output "           - WMI repository is corrupt (run: winmgmt /resetrepository)"
+    Write-Output "           - All installed KBs had null InstalledOn dates in WMI"
+    Write-Output ""
+    Write-Output "  Sentinel date written: $udfValue"
+    Write-Output "  Filter UDF 30 = 01/01/2000 in BrightGauge for unknown-state devices."
+}
+
+Write-Output ""
+Write-Output "── UDF 30 ─────────────────────────────────────────────────────"
+
+$udfErr = $false
+trap { $udfErr = $true; continue }
+New-ItemProperty -Path 'HKLM:\SOFTWARE\CentraStage' -Name 'Custom30' `
+    -PropertyType string -Value $udfValue -Force | Out-Null
+
+if ($udfErr) {
+    Write-Output "  [ERROR] Registry write failed. Verify script runs as SYSTEM"
+    Write-Output "          with write access to HKLM:\SOFTWARE\CentraStage."
+} else {
+    Write-Output "  Value  : $udfValue"
+    Write-Output "  Status : Written to UDF 30 successfully."
+}
+
+# ── Done ───────────────────────────────────────────────────────────────────────
+$scriptEnd = Get-Date
+$runtime   = [int](($scriptEnd - $scriptStart).TotalSeconds)
+Write-Output ""
+Write-Output "================================================================"
+Write-Output " Completed : $scriptEnd"
+Write-Output " Runtime   : ${runtime}s"
+Write-Output "================================================================"
